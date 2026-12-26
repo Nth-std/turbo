@@ -1,0 +1,103 @@
+# turbo — ускоритель загрузок для терминала
+
+![release](https://img.shields.io/github/v/release/Nth-std/turbo) ![license](https://img.shields.io/github/license/Nth-std/turbo) ![platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue)
+
+[English](README.md) | **Русский**
+
+Сегментные параллельные загрузки для терминала — для людей и агентов. Работает из коробки, ставится одной строкой.
+
+## Почему быстрее
+
+- **Сегменты через HTTP Range**: N независимых TCP-соединений пишут разные диапазоны файла — до ~N× на серверах с лимитом скорости на соединение (файлообменники, высокий RTT).
+- **SFTP**: те же сегменты по отдельным SSH-соединениям (ssh-agent/ключи, хосты проверяются по known_hosts).
+- **Кэш демона**: URL-keyed store — повторные загрузки отдаются мгновенно; устаревшие записи проверяются запросом `If-None-Match` (304 → мгновенный HIT, иначе обновление).
+- **`turbo brew`**: бутылки Homebrew качаются параллельно через turbo-шим, затем `brew install` льёт из кэша.
+- **Fallback**: сервер без Range → одиночный поток; целостность сохраняется всегда.
+- **Докачка**: Ctrl-C или обрыв не теряют прогресс (sidecar `<file>.turbo.json`, валидация по ETag/размеру).
+
+## Установка
+
+macOS / Linux (бинарник → `/usr/local/bin`, без sudo → `~/.local/bin`):
+
+    curl -fsSL https://raw.githubusercontent.com/Nth-std/turbo/main/install.sh | sh
+
+Windows (PowerShell, ставится в `%LOCALAPPDATA%\Programs\turbo`, путь добавляется в user PATH):
+
+    irm https://raw.githubusercontent.com/Nth-std/turbo/main/install.ps1 | iex
+
+Через Go:
+
+    go install github.com/Nth-std/turbo@latest
+
+## Быстрый старт
+
+    turbo get <url>                    # скачать (имя из URL), прогресс, докачка
+    turbo get -q <url> -o f.bin        # agent-friendly: тихо, чистый exit-код
+    turbo bench <url> [-N 8]           # turbo N=1 vs turbo N=N vs curl
+
+Демон «всегда работает» (автостарт при логине):
+
+    turbo service install              # launchd (macOS) или systemd --user (Linux)
+    turbo status                       # демон + кэш
+    turbo service uninstall            # убрать
+
+Параллельные бутылки Homebrew:
+
+    turbo brew install wget jq ripgrep # бутылки prefetch-ятся параллельно, brew льёт из кэша
+    turbo brew fetch wget jq           # только параллельная загрузка бутылок
+
+SFTP:
+
+    turbo get sftp://user@host/path/file.bin -N 8
+
+## Прозрачное ускорение для агентов и шелла
+
+    turbo install-shims
+    # в ~/.zshrc:
+    export PATH="$HOME/.turbo/bin:$PATH"               # curl/wget ускоряются автоматически
+    export HOMEBREW_CURL_PATH="$HOME/.turbo/bin/curl"  # даже голый brew качает через turbo
+
+Шимы ускоряют только простые GET-скачивания (`curl -L -o file url`); всё остальное (POST, HEAD, stdout) прозрачно уходит в настоящий curl/wget.
+
+Локальный прокси демона (plain HTTP): `MISS` = сегментная загрузка в кэш, повтор = мгновенно из кэша.
+
+    export http_proxy=http://127.0.0.1:8973
+
+HTTPS туннелируется (CONNECT) без MITM — сознательное решение, ничего не ставится в системное доверие.
+
+## Все команды
+
+| Команда | Что делает |
+|---|---|
+| `turbo get <url>` | сегментная загрузка + докачка (`-o`, `-N`, `-q`, `-H`, `-U`, `-timeout`) |
+| `turbo bench <url>` | сравнение turbo N=1 / N=N / curl |
+| `turbo serve` | демон: прокси + кэш + очередь (`-addr`, `-cache-ttl`) |
+| `turbo service install/uninstall` | автостарт демона (launchd/systemd) |
+| `turbo add <url> [-o out]` / `turbo jobs` | очередь загрузок демона |
+| `turbo cache list/clear` | локальный кэш |
+| `turbo brew <args…>` | brew с параллельным prefetch бутылок |
+| `turbo curl/wget <args…>` | совместимые шимы |
+| `turbo install-shims` / `turbo status` | установка шимов / обзор демона |
+
+## Архитектура
+
+- `internal/dl` — HTTP-движок (probe → segmented `WriteAt` → retry → resume → single fallback) и SFTP-движок (параллельные SSH-сессии).
+- `internal/cache` — URL-keyed кэш, TTL + ETag-ревалидация.
+- `internal/daemon` — forward proxy (HTTP ускоряется, CONNECT туннель), JSON API очереди.
+- `internal/brew` — параллельный prefetch бутылок (`brew fetch` × N через turbo-шим).
+- `internal/service` — launchd / systemd --user юниты.
+- `internal/shim` — curl/wget-совместимые шимы (Windows: `.cmd`).
+
+## Честные ограничения
+
+- CDN, которые не режут соединение (Fastly и др.), уже отдают полную скорость канала — там ускорения нет; `turbo bench` покажет.
+- HTTPS через прокси туннелируется без ускорения (MITM сознательно не делается).
+- SFTP требует ssh-доступ (агент или `~/.ssh/id_*`).
+
+## Тест-серверы
+
+`.tmp-test/` — тестовые двойники: `segserver.go` (HTTP с троттлингом и Range), `sftpserver.go` (SFTP с паролем).
+
+## Лицензия
+
+MIT — [LICENSE](LICENSE).
