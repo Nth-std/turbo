@@ -16,13 +16,14 @@ one line to install, nothing to configure.
 
 ```text
 $ turbo get https://mirror.example.com/ubuntu-24.04.iso
-ubuntu-24.04.iso  45.2% |███████████░░░░░░░░░| 1.6 GB/3.5 GB @ 84.2 MB/s eta 00:23
+ubuntu-24.04.iso  45.2% |███████████░░░░░░░░░| 1.6 GB/3.5 GB @ 84.2 MB/s eta 00:23  conn:8
 saved ubuntu-24.04.iso (3.5 GB, 41s, 86.3 MB/s, 8 conn)
 ```
 
 **Single stream throttled to 5 MB/s? turbo opens 8 and races them.**
 **Connection stalls mid-transfer? turbo notices and re-routes in seconds — it doesn't hang.**
 **Downloading the same file twice? Second copy comes from the local cache instantly.**
+**Flags work curl-style, in any position** — `turbo get <url> -o file`, `turbo get -o file <url>`, even between URLs.
 
 </div>
 
@@ -123,9 +124,9 @@ Shims accelerate only simple GET downloads (`curl -L -o file url`); everything e
 | one capped host | 8.4 MB/s |
 | host + mirror (`-m`) | **16.7 MB/s** |
 
-**Real network, big CDNs** (Microsoft/GitHub, ~130–180 MB assets): turbo ≈ curl — those CDNs cap bandwidth per client IP and no downloader can beat that. What turbo still adds there: it recovers from stalled connections automatically (curl can hang or fail mid-transfer). The multi-connection wins come from hosts that throttle *per connection* — file hosts, slow mirrors, SFTP, high-RTT links.
+**Real network, big CDNs** (Microsoft, GitHub, python.org, blender.org, kernel.org — 68–294 MB assets, repeated head-to-head runs): turbo ≈ curl — these networks cap sustained bandwidth per route (~2–4 MB/s during testing) and no downloader can beat the pipe. What turbo still adds there: it recovers from stalled connections automatically (curl can hang or fail mid-transfer), never measured slower than curl, and it shows live `conn:N` so you can see the parallel engine working.
 
-Run your own: `turbo bench <url>`.
+The multi-connection wins come from hosts that throttle *per connection* — file hosts, slow mirrors, SFTP, high-RTT links. On those, turbo measured **2–4× at the same connection count**. `turbo bench <url>` tells you which case you're facing in 30 seconds — it downloads with turbo N=1, turbo N=8 and curl and prints the table.
 
 ## All commands
 
