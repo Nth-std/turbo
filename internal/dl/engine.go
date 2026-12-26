@@ -4,12 +4,15 @@ package dl
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +29,11 @@ const (
 	MaxConnections = 32
 	// MinSegmentSize is the smallest range we are willing to split into.
 	MinSegmentSize = 4 << 20 // 4 MiB
+	// minChunk bounds how fine the adaptive range queue may split the file.
+	minChunk = 1 << 20 // 1 MiB
+	// chunkGiveUp is the number of queue-level failures of one range before
+	// the segmented path aborts and the caller falls back to one stream.
+	chunkGiveUp = 3
 	// metaSuffix marks the resume-state sidecar of an output file.
 	metaSuffix = ".turbo.json"
 	// segRetries bounds per-segment attempts before the segmented path fails.
@@ -35,12 +43,14 @@ const (
 // Options configures one download.
 type Options struct {
 	URL         string
-	Output      string      // target path; empty derives from URL
-	Connections int         // parallel segments (1 = single stream)
-	Quiet       bool        // suppress progress rendering
+	Output      string // target path; empty derives from URL
+	Connections int    // parallel segments (1 = single stream)
+	Quiet       bool   // suppress progress rendering
 	UserAgent   string
 	Header      http.Header // extra request headers
 	NoProxy     bool        // ignore http_proxy/https_proxy env (daemon paths use this to avoid loops)
+	Mirrors     []string    // alternate URLs for the same file (chunk round-robin)
+	SHA256      string      // if set, verify the downloaded file against this digest
 }
 
 // Result summarizes a finished download.
@@ -48,6 +58,7 @@ type Result struct {
 	ETag        string      // server validator of the downloaded content
 	Path        string
 	Size        int64
+	Transferred int64 // bytes actually moved this run (Size minus resumed prefix)
 	Connections int
 	Resumed     bool
 	Duration    time.Duration
@@ -61,6 +72,7 @@ type probeResult struct {
 	acceptRanges bool
 	etag         string
 	lastModified string
+	hosts        []string // primary final URL plus verified mirror URLs
 }
 
 func newTransport() *http.Transport {
@@ -91,7 +103,11 @@ func Do(ctx context.Context, opt Options) (*Result, error) {
 		opt.Connections = DefaultConnections
 	}
 	if isSFTP(opt.URL) {
-		return sftpDo(ctx, opt)
+		res, err := sftpDo(ctx, opt)
+		if err == nil {
+			err = verifySHA256(res.Path, opt.SHA256)
+		}
+		return res, err
 	}
 	if opt.Connections > MaxConnections {
 		opt.Connections = MaxConnections
@@ -105,7 +121,7 @@ func Do(ctx context.Context, opt Options) (*Result, error) {
 	}
 	client := &http.Client{Transport: tr}
 
-	pr, err := probe(ctx, client, opt)
+	pr, err := probeAll(ctx, client, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +157,19 @@ func Do(ctx context.Context, opt Options) (*Result, error) {
 		return nil, dlErr
 	}
 	res.Duration = time.Since(start)
+	res.Duration = time.Since(start)
+	moved := res.Transferred
+	if moved <= 0 {
+		moved = res.Size
+	}
 	if res.Duration > 0 {
-		res.Speed = float64(res.Size) / res.Duration.Seconds()
+		res.Speed = float64(moved) / res.Duration.Seconds()
 	}
 	res.ETag = pr.etag
 	res.Path = out
+	if err := verifySHA256(res.Path, opt.SHA256); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -164,7 +188,7 @@ func downloadSegmented(ctx context.Context, client *http.Client, pr *probeResult
 		os.Remove(meta)
 	}
 	if len(segs) == 0 {
-		segs = newSegments(pr.size, opt.Connections)
+		segs = newSegments(pr.size, optimalChunkCount(pr.size, opt.Connections))
 	}
 	base := int64(0)
 	for i := range segs {
@@ -228,19 +252,21 @@ func downloadSegmented(ctx context.Context, client *http.Client, pr *probeResult
 	if err := os.Rename(part, out); err != nil {
 		return nil, err
 	}
-	return &Result{Size: pr.size, Connections: len(segs), Resumed: resumed}, nil
+	conns := opt.Connections
+	if conns > len(segs) {
+		conns = len(segs)
+	}
+	return &Result{Size: pr.size, Transferred: pr.size - base, Connections: conns, Resumed: resumed}, nil
 }
 
-// fetchSegments runs opt.Connections workers over the segment list and
-// returns the first fatal error, if any.
+// fetchSegments runs opt.Connections workers over a shared queue of ranges.
+// Every worker always grabs the largest unfinished range, so completed
+// workers converge on the tail instead of idling, and slow or stalled
+// connections simply get fewer ranges. Failed ranges are requeued for
+// another worker (and another host, when mirrors are configured) before the
+// segmented path is declared dead.
 func fetchSegments(ctx context.Context, client *http.Client, pr *probeResult, opt Options, f *os.File, segs []segment, rep *reporter) error {
-	queue := make(chan *segment)
-	go func() {
-		defer close(queue)
-		for i := range segs {
-			queue <- &segs[i]
-		}
-	}()
+	q := newChunkQueue(segs)
 
 	workers := opt.Connections
 	if workers > len(segs) {
@@ -251,36 +277,126 @@ func fetchSegments(ctx context.Context, client *http.Client, pr *probeResult, op
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		firstErr error
-		failed   atomic.Bool
 	)
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
 		go func() {
 			defer wg.Done()
-			for s := range queue {
-				if failed.Load() || ctx.Err() != nil {
-					continue // drain the queue without fetching
+			for {
+				s, idx := q.take()
+				if s == nil {
+					return
 				}
-				if err := s.fetch(ctx, client, pr, opt, f, rep); err != nil {
+				if err := s.fetch(ctx, client, pr, opt, f, rep, idx); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
 					}
 					mu.Unlock()
-					failed.Store(true)
 				}
+				q.done(s, ctx.Err() != nil)
 			}
 		}()
 	}
 	wg.Wait()
+
+	complete := true
+	for i := range segs {
+		if segs[i].done.Load() != segs[i].end-segs[i].start+1 {
+			complete = false
+			break
+		}
+	}
+	if complete {
+		return nil
+	}
 	return firstErr
 }
 
+// chunkQueue hands out unfinished ranges to workers, largest first, one
+// holder per range. It replaces the fixed one-segment-per-worker split:
+// with N*4 fine-grained ranges the tail of the file is always downloaded
+// by whichever connections are still free.
+type chunkQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	segs   []*segment
+	active int
+	gaveUp bool
+}
+
+func newChunkQueue(segs []segment) *chunkQueue {
+	q := &chunkQueue{segs: make([]*segment, len(segs))}
+	for i := range segs {
+		q.segs[i] = &segs[i]
+	}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+// take blocks until an unheld range with remaining bytes exists and returns
+// it with its index, or nil when everything is fetched or a range exhausted
+// its retry budget.
+func (q *chunkQueue) take() (*segment, int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for {
+		if q.gaveUp {
+			return nil, -1
+		}
+		var (
+			best    *segment
+			bestRem int64
+			bestIdx = -1
+		)
+		for i, s := range q.segs {
+			if s.inFlight {
+				continue
+			}
+			rem := s.end - s.start + 1 - s.done.Load()
+			if rem > 0 && rem > bestRem {
+				best, bestRem, bestIdx = s, rem, i
+			}
+		}
+		if best != nil {
+			best.inFlight = true
+			q.active++
+			return best, bestIdx
+		}
+		if q.active == 0 {
+			return nil, -1 // nothing left to fetch
+		}
+		q.cond.Wait()
+	}
+}
+
+// done releases a held range. Failed ranges go back into the queue until
+// they exhaust chunkGiveUp attempts, which stops the segmented path and
+// lets the caller fall back to a single stream.
+func (q *chunkQueue) done(s *segment, cancelled bool) {
+	q.mu.Lock()
+	q.active--
+	s.inFlight = false
+	if cancelled {
+		q.gaveUp = true
+	}
+	s.attempts++
+	rem := s.end - s.start + 1 - s.done.Load()
+	if rem > 0 && s.attempts >= chunkGiveUp {
+		q.gaveUp = true
+	}
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
 // segment is one [start,end] inclusive range; done counts bytes already
-// written to disk.
+// written to disk. inFlight and attempts are guarded by the chunkQueue
+// mutex; done is updated atomically by the owning worker.
 type segment struct {
 	start, end int64
 	done       atomic.Int64
+	inFlight   bool
+	attempts   int
 }
 
 func (s *segment) state() segState {
@@ -288,28 +404,34 @@ func (s *segment) state() segState {
 }
 
 // fetch downloads one range with retries, writing into the file at the
-// right offset until the segment is complete.
-func (s *segment) fetch(ctx context.Context, client *http.Client, pr *probeResult, opt Options, f *os.File, rep *reporter) error {
+// right offset until the segment is complete. With mirrors configured the
+// attempt rotates across hosts; If-Range is only sent to a single host
+// because mirror ETags can legitimately differ.
+func (s *segment) fetch(ctx context.Context, client *http.Client, pr *probeResult, opt Options, f *os.File, rep *reporter, idx int) error {
 	var lastErr error
 	for attempt := 0; attempt < segRetries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 			}
 		}
 		off := s.start + s.done.Load()
 		if off > s.end {
 			return nil
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.finalURL, nil)
+		url := pr.finalURL
+		if len(pr.hosts) > 1 {
+			url = pr.hosts[(idx+attempt)%len(pr.hosts)]
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return err
 		}
 		applyHeaders(req, opt)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, s.end))
-		if pr.etag != "" {
+		if pr.etag != "" && len(pr.hosts) == 1 {
 			req.Header.Set("If-Range", pr.etag)
 		}
 		resp, err := client.Do(req)
@@ -330,6 +452,14 @@ func (s *segment) fetch(ctx context.Context, client *http.Client, pr *probeResul
 			resp.Body.Close()
 			lastErr = fmt.Errorf("dl: range request answered %d", resp.StatusCode)
 			continue
+		}
+		if cr := resp.Header.Get("Content-Range"); cr != "" {
+			if start, ok := contentRangeStart(cr); ok && start != off {
+				io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				lastErr = fmt.Errorf("dl: %s returned offset %d, want %d", hostLabel(url), start, off)
+				continue
+			}
 		}
 		lastErr = s.stream(ctx, resp.Body, f, off, rep)
 		resp.Body.Close()
@@ -407,7 +537,7 @@ func downloadSingle(ctx context.Context, client *http.Client, pr *probeResult, o
 		// resuming from offset
 	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && appendMode && pr.size >= 0 && offset == pr.size:
 		// everything was already downloaded, just never renamed
-		return finishSingle(out, pr.size, true)
+		return finishSingle(out, pr.size, 0, true)
 	case resp.StatusCode == http.StatusOK:
 		if appendMode { // server ignored the range: restart from scratch
 			offset = 0
@@ -461,14 +591,14 @@ func downloadSingle(ctx context.Context, client *http.Client, pr *probeResult, o
 	if pr.size >= 0 && size != pr.size {
 		return nil, fmt.Errorf("dl: got %d bytes, want %d", size, pr.size)
 	}
-	return finishSingle(out, size, appendMode && offset > 0)
+	return finishSingle(out, size, written, appendMode && offset > 0)
 }
 
-func finishSingle(out string, size int64, resumed bool) (*Result, error) {
+func finishSingle(out string, size int64, transferred int64, resumed bool) (*Result, error) {
 	if err := os.Rename(out+".part", out); err != nil {
 		return nil, err
 	}
-	return &Result{Size: size, Connections: 1, Resumed: resumed}, nil
+	return &Result{Size: size, Transferred: transferred, Connections: 1, Resumed: resumed}, nil
 }
 
 // segState is the JSON shape of one segment in the resume sidecar.
@@ -543,12 +673,33 @@ func writeState(path string, st *fileState) {
 	}
 }
 
+// optimalChunkCount picks a range granularity of ~4 ranges per connection.
+// Fine-grained ranges let workers rebalance around slow connections and
+// converge on the tail; the 1 MiB floor and 256-range cap keep request
+// overhead negligible.
+func optimalChunkCount(size int64, workers int) int {
+	if workers < 1 {
+		workers = 1
+	}
+	n := int64(workers) * 4
+	if max := size / minChunk; n > max {
+		n = max
+	}
+	if n > 256 {
+		n = 256
+	}
+	if n < 1 {
+		n = 1
+	}
+	return int(n)
+}
+
 func newSegments(size int64, n int) []segment {
 	if n < 1 {
 		n = 1
 	}
-	if size/MinSegmentSize < int64(n) {
-		n = int(size / MinSegmentSize)
+	if size/minChunk < int64(n) {
+		n = int(size / minChunk)
 		if n < 1 {
 			n = 1
 		}
@@ -565,6 +716,78 @@ func newSegments(size int64, n int) []segment {
 		start = end + 1
 	}
 	return segs
+}
+
+// probeAll probes the primary URL and all mirrors concurrently, keeps the
+// first reachable source as primary and appends compatible mirrors (same
+// size, range support) as extra hosts for chunk round-robin.
+func probeAll(ctx context.Context, client *http.Client, opt Options) (*probeResult, error) {
+	urls := append([]string{opt.URL}, opt.Mirrors...)
+	probes := make([]*probeResult, len(urls))
+	var wg sync.WaitGroup
+	for i, u := range urls {
+		wg.Add(1)
+		go func(i int, u string) {
+			defer wg.Done()
+			p, err := probe(ctx, client, Options{URL: u, UserAgent: opt.UserAgent, Header: opt.Header})
+			if err == nil {
+				probes[i] = p
+			}
+		}(i, u)
+	}
+	wg.Wait()
+
+	var primary *probeResult
+	for _, p := range probes {
+		if p == nil {
+			continue
+		}
+		if primary == nil {
+			primary = p
+			continue
+		}
+		if p.acceptRanges && primary.acceptRanges && p.size == primary.size {
+			primary.hosts = append(primary.hosts, p.finalURL)
+		}
+	}
+	if primary == nil {
+		return nil, fmt.Errorf("dl: no reachable source among %d URLs", len(urls))
+	}
+	primary.hosts = append([]string{primary.finalURL}, primary.hosts...)
+	return primary, nil
+}
+
+// verifySHA256 checks the finished file against a user-supplied digest.
+// On mismatch the file is deleted and an error returned.
+func verifySHA256(path, want string) error {
+	want = strings.ToLower(strings.TrimSpace(want))
+	if want == "" {
+		return nil
+	}
+	if len(want) != 64 {
+		return fmt.Errorf("dl: --sha256 wants 64 hex chars, got %d", len(want))
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != want {
+		os.Remove(path)
+		return fmt.Errorf("dl: checksum mismatch: got %s want %s", got, want)
+	}
+	return nil
+}
+
+func hostLabel(link string) string {
+	if u, err := url.Parse(link); err == nil {
+		return u.Host
+	}
+	return "host"
 }
 
 // probe issues a ranged GET for the first byte to discover size, range
@@ -613,6 +836,19 @@ func contentRangeTotal(v string) (int64, bool) {
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(total), 10, 64)
 	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func contentRangeStart(v string) (int64, bool) {
+	v = strings.TrimPrefix(v, "bytes ")
+	first, _, ok := strings.Cut(v, "-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	if err != nil || n < 0 {
 		return 0, false
 	}
 	return n, true

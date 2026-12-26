@@ -47,8 +47,8 @@ func (s *Store) key(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Store) dataPath(k string) string { return filepath.Join(s.Dir, k + ".data") }
-func (s *Store) metaPath(k string) string { return filepath.Join(s.Dir, k + ".meta") }
+func (s *Store) dataPath(k string) string { return filepath.Join(s.Dir, k+".data") }
+func (s *Store) metaPath(k string) string { return filepath.Join(s.Dir, k+".meta") }
 
 // PathFor returns the data file path for a URL (valid after Adopt).
 func (s *Store) PathFor(raw string) string { return s.dataPath(s.key(raw)) }
@@ -73,6 +73,7 @@ func (s *Store) Get(raw string) (path string, size int64, ok bool) {
 	}
 	return s.dataPath(k), m.Size, true
 }
+
 // GetStale returns a cached path even when past TTL, together with its
 // ETag, so callers can revalidate with If-None-Match.
 func (s *Store) GetStale(raw string) (path string, etag string, ok bool) {

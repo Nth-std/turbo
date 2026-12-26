@@ -15,25 +15,27 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/Nth-std/turbo/internal/cache"
 	"github.com/Nth-std/turbo/internal/brew"
+	"github.com/Nth-std/turbo/internal/cache"
 	"github.com/Nth-std/turbo/internal/daemon"
 	"github.com/Nth-std/turbo/internal/dl"
-	"github.com/Nth-std/turbo/internal/shim"
 	"github.com/Nth-std/turbo/internal/service"
+	"github.com/Nth-std/turbo/internal/shim"
 )
 
 // version is overridden at build time via -ldflags "-X main.version=...".
-var version = "0.3.0"
-
+var version = "0.4.0"
 
 func usage() {
 	fmt.Print(`turbo ` + version + ` — terminal download accelerator
 
 usage:
-  turbo get <url>  [options]     download a file with parallel segments
+  turbo get <url> [-m mirror,...] [options]
+                                 download a file with parallel segments
+  turbo get <url1> <url2> ...     batch: download several files in parallel
   turbo bench <url> [-N 8]       compare turbo N=1 / turbo N=N / curl
   turbo serve [-addr a]          daemon: local proxy + cache + job queue
   turbo add <url> [-o out]       queue a download on the daemon
@@ -50,10 +52,13 @@ usage:
 get options:
   -o path       output file (default: derived from URL)
   -N n          parallel connections (default 8, max 32)
+  -m url        mirror URL for the same file (repeatable/comma-separated);
+                ranges round-robin across all sources for extra speed
   -q            quiet: no progress output (agent-friendly)
   -H 'K: V'     extra request header (repeatable)
   -U agent      user agent
   -timeout d    overall timeout (0 = none)
+  -sha256 hex   verify the file against a sha256 digest after download
 
 Environment: TURBO_ADDR overrides the daemon address (default http://127.0.0.1:8973).
 Plain-HTTP downloads honor http_proxy/https_proxy; the daemon itself ignores them.
@@ -180,7 +185,6 @@ func cmdCache(args []string) {
 
 type headerList []string
 
-
 func cmdService(args []string) {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: turbo service install|uninstall")
@@ -250,6 +254,19 @@ func contextWithSignal() (context.Context, func()) {
 	return signal.NotifyContext(context.Background(), os.Interrupt)
 }
 
+type urlList []string
+
+func (l *urlList) String() string { return strings.Join(*l, ",") }
+
+func (l *urlList) Set(v string) error {
+	for _, u := range strings.Split(v, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			*l = append(*l, u)
+		}
+	}
+	return nil
+}
+
 func cmdGet(args []string) {
 	fs := flag.NewFlagSet("get", flag.ExitOnError)
 	out := fs.String("o", "", "output file (default: derived from URL)")
@@ -257,11 +274,18 @@ func cmdGet(args []string) {
 	quiet := fs.Bool("q", false, "quiet output")
 	agent := fs.String("U", "", "user agent")
 	tmo := fs.Duration("timeout", 0, "overall timeout (0 = none)")
+	sha := fs.String("sha256", "", "verify against sha256 digest after download")
+	var mirrors urlList
+	fs.Var(&mirrors, "m", "mirror URL for the same file, repeatable or comma-separated")
 	var headers headerList
 	fs.Var(&headers, "H", "extra header 'Key: value' (repeatable)")
 	fs.Parse(args)
 	if fs.NArg() < 1 {
 		usage()
+		os.Exit(2)
+	}
+	if fs.NArg() > 1 && *out != "" {
+		fmt.Fprintln(os.Stderr, "turbo: -o applies to a single URL; batch mode derives names from URLs")
 		os.Exit(2)
 	}
 	hdr, err := buildHeaders(headers)
@@ -276,20 +300,61 @@ func cmdGet(args []string) {
 		ctx, cancel = context.WithTimeout(ctx, *tmo)
 		defer cancel()
 	}
-	res, err := dl.Do(ctx, dl.Options{
-		URL:         fs.Arg(0),
-		Output:      *out,
-		Connections: *conns,
-		Quiet:       *quiet,
-		UserAgent:   *agent,
-		Header:      hdr,
-	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "turbo: error:", err)
+
+	download := func(u string) (*dl.Result, error) {
+		return dl.Do(ctx, dl.Options{
+			URL:         u,
+			Output:      *out,
+			Connections: *conns,
+			Quiet:       *quiet || fs.NArg() > 1,
+			UserAgent:   *agent,
+			Header:      hdr,
+			Mirrors:     mirrors,
+			SHA256:      *sha,
+		})
+	}
+
+	if fs.NArg() == 1 {
+		res, err := download(fs.Arg(0))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "turbo: error:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("saved %s (%s, %s, %.1f MB/s, %d conn)\n",
+			res.Path, dl.FormatBytes(res.Size), res.Duration.Round(time.Millisecond), res.Speed/1e6, res.Connections)
+		return
+	}
+
+	// Batch mode: files in parallel (4 at a time), progress meters off,
+	// one summary line per finished file.
+	sem := make(chan struct{}, 4)
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		failed int
+	)
+	for _, u := range fs.Args() {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(u string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			res, err := download(u)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "turbo:", u, "error:", err)
+				failed++
+				return
+			}
+			fmt.Printf("saved %s (%s, %s, %.1f MB/s, %d conn)\n",
+				res.Path, dl.FormatBytes(res.Size), res.Duration.Round(time.Millisecond), res.Speed/1e6, res.Connections)
+		}(u)
+	}
+	wg.Wait()
+	if failed > 0 {
 		os.Exit(1)
 	}
-	fmt.Printf("saved %s (%s, %s, %.1f MB/s, %d conn)\n",
-		res.Path, dl.FormatBytes(res.Size), res.Duration.Round(time.Millisecond), res.Speed/1e6, res.Connections)
 }
 
 func cmdBench(args []string) {
@@ -345,7 +410,7 @@ func cmdBench(args []string) {
 	if err != nil {
 		fail(err)
 	}
-	rows = append(rows, row{"curl", float64(st.Size())/time.Since(start).Seconds()})
+	rows = append(rows, row{"curl", float64(st.Size()) / time.Since(start).Seconds()})
 
 	base := rows[0].speed
 	fmt.Println("\nbenchmark results for", u)
