@@ -24,7 +24,7 @@ import (
 
 const (
 	// DefaultConnections is the default number of parallel range requests.
-	DefaultConnections = 8
+	DefaultConnections = 16
 	// MaxConnections caps per-download concurrency.
 	MaxConnections = 32
 	// MinSegmentSize is the smallest range we are willing to split into.

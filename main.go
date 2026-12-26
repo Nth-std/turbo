@@ -27,7 +27,7 @@ import (
 )
 
 // version is overridden at build time via -ldflags "-X main.version=...".
-var version = "0.4.2"
+var version = "0.4.3"
 
 func usage() {
 	fmt.Print(`turbo ` + version + ` — terminal download accelerator
@@ -51,7 +51,7 @@ usage:
 
 get options:
   -o path       output file (default: derived from URL)
-  -N n          parallel connections (default 8, max 32)
+  -N n          parallel connections (default 16, max 32)
   -m url        mirror URL for the same file (repeatable/comma-separated);
                 ranges round-robin across all sources for extra speed
   -q            quiet: no progress output (agent-friendly)

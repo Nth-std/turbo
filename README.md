@@ -33,7 +33,7 @@ saved ubuntu-24.04.iso (3.5 GB, 41s, 86.3 MB/s, 8 conn)
 
 | | |
 |---|---|
-| ⚡ **Adaptive multi-connection engine** | The file is split into fine ranges; every free worker grabs the largest unfinished one. Slow or stalled connections automatically get less work — no idle workers watching one connection crawl to the finish. |
+| ⚡ **Adaptive multi-connection engine** | The file is split into fine ranges; every free worker grabs the largest unfinished one. Slow or stalled connections automatically get less work — no idle workers watching one connection crawl to the finish. **16 connections by default.** |
 | 🔁 **Mirrors** | `-m url2 -m url3` — ranges round-robin across several sources of the same file, verified by size. Bypasses per-host bandwidth caps, dodges a dying CDN node mid-download. |
 | ⏸️ **Resume that works** | Ctrl-C, crash, Wi-Fi drop — rerun the same command and it continues from where it stopped. Sidecar state validated by ETag/size. |
 | 🛟 **Retries that keep speed** | Failed ranges are retried fast and requeued to another worker/host — a few dead connections don't collapse the download into single-stream mode. Stalled transfers are cut by a 30 s watchdog and retried. |
@@ -82,7 +82,7 @@ turbo bench <url>                   # turbo N=1 vs turbo N=N vs curl — see you
 More speed, more control:
 
 ```sh
-turbo get -N 16 <url>                            # more connections (default 8, max 32)
+turbo get -N 32 <url>                            # more connections (default 16, max 32)
 turbo get -m https://mirror/f.iso <url>          # race a mirror
 turbo get -sha256 <64-hex> <url>                 # verify checksum
 turbo get -H 'Cookie: session=…' -U 'MyApp/1.0' <url>   # headers, custom UA
