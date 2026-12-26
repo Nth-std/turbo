@@ -18,6 +18,7 @@ type reporter struct {
 	total  atomic.Int64
 	base   atomic.Int64
 	loaded atomic.Int64
+	conns  atomic.Int64 // active workers, shown in the meter
 	start  time.Time
 	stop   chan struct{}
 	done   chan struct{}
@@ -43,6 +44,7 @@ func newReporter(quiet bool, name string, total int64) *reporter {
 
 func (r *reporter) add(n int64)     { r.loaded.Add(n) }
 func (r *reporter) setBase(n int64) { r.base.Store(n) }
+func (r *reporter) setConns(n int)  { r.conns.Store(int64(n)) }
 
 // loop repaints the meter at 10 Hz until stop.
 func (r *reporter) loop() {
@@ -81,15 +83,23 @@ func (r *reporter) line(b, speed float64) string {
 	}
 	total := r.total.Load()
 	if total <= 0 {
-		return fmt.Sprintf("%s  %s @ %s/s", name, FormatBytes(int64(b)), FormatBytes(int64(speed)))
+		return fmt.Sprintf("%s  %s @ %s/s%s", name, FormatBytes(int64(b)), FormatBytes(int64(speed)), connsPart(int(r.conns.Load())))
 	}
 	pct := 100 * b / float64(total)
 	eta := ""
 	if speed > 0 && float64(total) > b {
 		eta = " eta " + FormatDuration(time.Duration((float64(total)-b)/speed*float64(time.Second)))
 	}
-	return fmt.Sprintf("%s %5.1f%% |%s| %s/%s @ %s/s%s",
-		name, pct, barString(pct, 20), FormatBytes(int64(b)), FormatBytes(total), FormatBytes(int64(speed)), eta)
+	return fmt.Sprintf("%s %5.1f%% |%s| %s/%s @ %s/s%s%s",
+		name, pct, barString(pct, 20), FormatBytes(int64(b)), FormatBytes(total), FormatBytes(int64(speed)), eta, connsPart(int(r.conns.Load())))
+}
+
+// connsPart appends the active connection count once it is known.
+func connsPart(n int) string {
+	if n <= 1 {
+		return ""
+	}
+	return fmt.Sprintf("  conn:%d", n)
 }
 
 func barString(pct float64, width int) string {

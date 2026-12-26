@@ -272,6 +272,7 @@ func fetchSegments(ctx context.Context, client *http.Client, pr *probeResult, op
 	if workers > len(segs) {
 		workers = len(segs)
 	}
+	rep.setConns(workers)
 
 	var (
 		wg       sync.WaitGroup
@@ -539,6 +540,8 @@ func downloadSingle(ctx context.Context, client *http.Client, pr *probeResult, o
 		os.Remove(out + metaSuffix)
 		_ = os.Remove(part)
 	}
+
+	rep.setConns(1)
 
 	offset := int64(0)
 	if st, err := os.Stat(part); err == nil {

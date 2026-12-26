@@ -27,7 +27,7 @@ import (
 )
 
 // version is overridden at build time via -ldflags "-X main.version=...".
-var version = "0.4.1"
+var version = "0.4.2"
 
 func usage() {
 	fmt.Print(`turbo ` + version + ` — terminal download accelerator
