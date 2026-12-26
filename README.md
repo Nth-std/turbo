@@ -1,136 +1,186 @@
-# turbo — terminal download accelerator
+<div align="center">
 
-![release](https://img.shields.io/github/v/release/Nth-std/turbo) ![license](https://img.shields.io/github/license/Nth-std/turbo) ![platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue)
+# ⚡ turbo
 
-**English** | [Русский](README.ru.md)
+**Download accelerator for the terminal**
 
-Segmented parallel downloads for the terminal — for humans and agents. Works out of the box, installs with one line.
+Multi-connection, mirror-racing, never-hangs downloads for humans *and* agents —
+one line to install, nothing to configure.
 
-## Why it's faster
+[![release](https://img.shields.io/github/v/release/Nth-std/turbo)](https://github.com/Nth-std/turbo/releases)
+[![license](https://img.shields.io/github/license/Nth-std/turbo)](LICENSE)
+[![platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue)](#install)
+[![go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 
-- **Segments over HTTP Range**: N independent TCP connections write different ranges of the file — up to ~N× on servers that throttle per connection (file hosts, high RTT links).
-- **Adaptive chunk queue**: the file is split into ~4 ranges per connection, and every free worker always grabs the largest unfinished one. Slow or stalled connections simply get fewer ranges — the tail is always downloaded by whoever is free (this alone is ~2× vs fixed splitting on uneven servers, same connection count).
-- **Mirrors** (`-m`): ranges round-robin across several URLs of the same file, verified to match by size — bypasses per-host bandwidth caps and dodges a failing CDN node on the fly.
-- **Retries that keep speed**: a dropped range is retried quickly (0.5s backoff) and, if it keeps failing, requeued to another worker/host — a few dead connections no longer collapse the download into single-stream mode.
-- **SFTP**: the same segments over separate SSH connections (ssh-agent/keys, host keys verified against known_hosts).
-- **Daemon cache**: URL-keyed store — repeated downloads are served instantly; stale entries are revalidated with `If-None-Match` (304 → instant HIT, otherwise refreshed).
-- **`turbo brew`**: Homebrew bottles are prefetched in parallel through the turbo shim, then `brew install` pours from the local cache.
-- **Fallback**: no Range support on the server → single stream; integrity is always preserved.
-- **Resume**: Ctrl-C or a dropped connection loses nothing (sidecar `<file>.turbo.json`, validated by ETag/size).
+**English** · [Русский](README.ru.md)
+
+```text
+$ turbo get https://mirror.example.com/ubuntu-24.04.iso
+ubuntu-24.04.iso  45.2% |███████████░░░░░░░░░| 1.6 GB/3.5 GB @ 84.2 MB/s eta 00:23
+saved ubuntu-24.04.iso (3.5 GB, 41s, 86.3 MB/s, 8 conn)
+```
+
+**Single stream throttled to 5 MB/s? turbo opens 8 and races them.**
+**Connection stalls mid-transfer? turbo notices and re-routes in seconds — it doesn't hang.**
+**Downloading the same file twice? Second copy comes from the local cache instantly.**
+
+</div>
+
+---
+
+## Highlights
+
+| | |
+|---|---|
+| ⚡ **Adaptive multi-connection engine** | The file is split into fine ranges; every free worker grabs the largest unfinished one. Slow or stalled connections automatically get less work — no idle workers watching one connection crawl to the finish. |
+| 🔁 **Mirrors** | `-m url2 -m url3` — ranges round-robin across several sources of the same file, verified by size. Bypasses per-host bandwidth caps, dodges a dying CDN node mid-download. |
+| ⏸️ **Resume that works** | Ctrl-C, crash, Wi-Fi drop — rerun the same command and it continues from where it stopped. Sidecar state validated by ETag/size. |
+| 🛟 **Retries that keep speed** | Failed ranges are retried fast and requeued to another worker/host — a few dead connections don't collapse the download into single-stream mode. Stalled transfers are cut by a 30 s watchdog and retried. |
+| 📦 **Batch mode** | `turbo get url1 url2 url3` — several files in parallel. |
+| 🔒 **Checksums** | `-sha256 <hex>` — verified after download; mismatch deletes the file and fails loudly. |
+| 🗄️ **Instant cache repeats** | The always-on daemon keeps a URL-keyed cache: repeated downloads (agents love these) are served from disk instantly; stale entries are revalidated with `If-None-Match`. |
+| 🍺 **Homebrew prefetch** | `turbo brew install wget jq ripgrep` — bottles are fetched in parallel into brew's cache, then poured locally. |
+| 🧩 **curl/wget shims** | Simple GET downloads routed through turbo automatically — for you *and* your coding agents. Everything else passes through untouched. |
+| 🖥️ **SFTP** | The same multi-connection engine over separate SSH sessions (agent/keys, known_hosts verification). |
 
 ## Install
 
 macOS / Linux (binary → `/usr/local/bin`, or `~/.local/bin` without sudo):
 
-    curl -fsSL https://raw.githubusercontent.com/Nth-std/turbo/main/install.sh | sh
+```sh
+curl -fsSL https://raw.githubusercontent.com/Nth-std/turbo/main/install.sh | sh
+```
 
-Windows (PowerShell, installs to `%LOCALAPPDATA%\Programs\turbo`, adds itself to user PATH):
+Windows (PowerShell; installs to `%LOCALAPPDATA%\Programs\turbo`, adds itself to user PATH):
 
-    irm https://raw.githubusercontent.com/Nth-std/turbo/main/install.ps1 | iex
+```powershell
+irm https://raw.githubusercontent.com/Nth-std/turbo/main/install.ps1 | iex
+```
 
 With Go:
 
-    go install github.com/Nth-std/turbo@latest
+```sh
+go install github.com/Nth-std/turbo@latest
+```
+
+From source:
+
+```sh
+git clone https://github.com/Nth-std/turbo && cd turbo && make build
+```
 
 ## Quick start
 
-    turbo get <url>                    # download (name from URL), progress, resume
-    turbo get -q <url> -o f.bin        # agent-friendly: quiet, clean exit codes
-    turbo bench <url> [-N 8]           # turbo N=1 vs turbo N=N vs curl
+```sh
+turbo get <url>                     # download (name from URL), live progress, resume
+turbo get -q <url> -o f.bin         # agent-friendly: quiet, clean exit codes
+turbo get url1 url2 url3            # batch: several files at once
+turbo bench <url>                   # turbo N=1 vs turbo N=N vs curl — see your real numbers
+```
 
-Mirrors, checksums, several files at once:
+More speed, more control:
 
-    turbo get -N 16 -m https://mirror1/f.iso -m https://mirror2/f.iso https://main/f.iso
-    turbo get -sha256 <64-hex-digest> <url>   # verify after download, delete on mismatch
-    turbo get url1 url2 url3             # batch: files download in parallel
+```sh
+turbo get -N 16 <url>                            # more connections (default 8, max 32)
+turbo get -m https://mirror/f.iso <url>          # race a mirror
+turbo get -sha256 <64-hex> <url>                 # verify checksum
+turbo get -H 'Cookie: session=…' -U 'MyApp/1.0' <url>   # headers, custom UA
+```
 
-The "always on" daemon (starts at login):
+The always-on daemon (cache + queue; starts at login):
 
-    turbo service install              # launchd (macOS) or systemd --user (Linux)
-    turbo status                       # daemon + cache overview
-    turbo service uninstall            # remove
+```sh
+turbo service install               # launchd (macOS) / systemd --user (Linux)
+turbo status                        # daemon + cache overview
+```
 
-Parallel Homebrew bottles:
+Transparent acceleration for your shell and agents:
 
-    turbo brew install wget jq ripgrep # bottles prefetched in parallel, brew pours from cache
-    turbo brew fetch wget jq           # parallel bottle downloads only
+```sh
+turbo install-shims
+# add to ~/.zshrc:
+export PATH="$HOME/.turbo/bin:$PATH"               # curl/wget GETs get accelerated
+export HOMEBREW_CURL_PATH="$HOME/.turbo/bin/curl"  # even plain brew downloads
+```
 
-SFTP:
-
-    turbo get sftp://user@host/path/file.bin -N 8
-
-## Transparent acceleration for agents and shells
-
-    turbo install-shims
-    # in ~/.zshrc:
-    export PATH="$HOME/.turbo/bin:$PATH"               # curl/wget get accelerated automatically
-    export HOMEBREW_CURL_PATH="$HOME/.turbo/bin/curl"  # even plain brew downloads via turbo
-
-Shims accelerate only simple GET downloads (`curl -L -o file url`); everything else (POST, HEAD, stdout streams) passes through to the real curl/wget untouched.
-
-The daemon's local proxy (plain HTTP): `MISS` = segmented download into cache, repeat = instant from cache.
-
-    export http_proxy=http://127.0.0.1:8973
-
-HTTPS is tunneled (CONNECT) without MITM — a deliberate choice; nothing is installed into system trust.
-
-## All commands
-
-| Command | What it does |
-|---|---|
-| `turbo get <url>` | segmented download + resume (`-o`, `-N`, `-q`, `-H`, `-U`, `-timeout`, `-m mirror`, `-sha256`) |
-| `turbo get url1 url2 …` | batch mode: several files in parallel |
-| `turbo bench <url>` | compare turbo N=1 / N=N / curl |
-| `turbo serve` | daemon: proxy + cache + queue (`-addr`, `-cache-ttl`) |
-| `turbo service install/uninstall` | daemon autostart (launchd/systemd) |
-| `turbo add <url> [-o out]` / `turbo jobs` | daemon download queue |
-| `turbo cache list/clear` | local download cache |
-| `turbo brew <args…>` | brew with parallel bottle prefetch |
-| `turbo curl/wget <args…>` | compatible shims |
-| `turbo install-shims` / `turbo status` | install shims / daemon overview |
-
-## Architecture
-
-- `internal/dl` — HTTP engine (probe → adaptive range queue over `WriteAt` → retry/rebalance → resume → single-stream fallback) and the SFTP engine (parallel SSH sessions).
-- `internal/cache` — URL-keyed cache, TTL + ETag revalidation.
-- `internal/daemon` — forward proxy (plain HTTP accelerated, CONNECT tunneled), JSON queue API.
-- `internal/brew` — parallel bottle prefetch (`brew fetch` × N via the turbo shim).
-- `internal/service` — launchd / systemd --user units.
-- `internal/shim` — curl/wget-compatible shims (`.cmd` on Windows).
+Shims accelerate only simple GET downloads (`curl -L -o file url`); everything else (POST, HEAD, stdout streams) passes through to the real curl/wget. Homebrew bottles go parallel automatically with `turbo brew install …`.
 
 ## Benchmarks
 
-Local lab (128 MB file, per-connection speeds intentionally uneven 1–4 MB/s — the classic slow-file-host profile; same N=8 for both engines):
+**Lab** — 128 MB file from a server with uneven per-connection speeds (1–4 MB/s), the classic slow-file-host profile. Same connection count for both engines; every run verified by SHA-256:
 
 | engine | time | throughput |
 |---|---|---|
 | curl (1 stream) | ~2 min | ~1 MB/s |
 | turbo v0.3 (fixed segments) | 16.3 s | 8.2 MB/s |
-| turbo v0.4 (adaptive queue) | **8.1 s** | **16.6 MB/s** |
-| turbo v0.4, N=16 | **4.0 s** | **33.4 MB/s** |
+| **turbo v0.4 (adaptive queue), N=8** | **8.1 s** | **16.6 MB/s — 2× at the same N** |
+| **turbo v0.4, N=16** | **4.0 s** | **33.4 MB/s — 4×** |
 
-Two hosts, each capping aggregate bandwidth at 8 MB/s (`-m` mirror):
+**Mirrors** — two hosts, each capping aggregate bandwidth at 8 MB/s:
 
 | source | throughput |
 |---|---|
 | one capped host | 8.4 MB/s |
-| host + mirror | **16.7 MB/s** |
+| host + mirror (`-m`) | **16.7 MB/s** |
 
-Every run verified by SHA-256. Run your own: `turbo bench <url>`.
+**Real network, big CDNs** (Microsoft/GitHub, ~130–180 MB assets): turbo ≈ curl — those CDNs cap bandwidth per client IP and no downloader can beat that. What turbo still adds there: it recovers from stalled connections automatically (curl can hang or fail mid-transfer). The multi-connection wins come from hosts that throttle *per connection* — file hosts, slow mirrors, SFTP, high-RTT links.
 
-Real network, big CDNs (VSCode/Microsoft, GitHub assets): both sides ~2–3 MB/s — those CDNs cap bandwidth per client IP, and no downloader can beat that. What turbo still adds there: it recovers from stalled connections automatically (curl can hang or fail mid-transfer) and validates mirror sizes.
+Run your own: `turbo bench <url>`.
 
-The multi-connection wins come from hosts that throttle **per connection** — file hosts, slow mirrors, SFTP, high-RTT links. `turbo bench <url>` shows which kind you're facing.
+## All commands
 
-## Honest limitations
+| Command | What it does |
+|---|---|
+| `turbo get <url>` | segmented download + resume (`-o`, `-N`, `-q`, `-H`, `-U`, `-timeout`, `-m`, `-sha256`) |
+| `turbo get url1 url2 …` | batch mode: several files in parallel |
+| `turbo bench <url>` | compare turbo N=1 / N=N / curl |
+| `turbo serve` | daemon: proxy + cache + queue (`-addr`, `-cache-ttl`) |
+| `turbo service install/uninstall` | daemon autostart (launchd / systemd) |
+| `turbo add <url> [-o out]` · `turbo jobs` | daemon download queue |
+| `turbo cache list/clear` | local download cache |
+| `turbo brew <args…>` | brew with parallel bottle prefetch |
+| `turbo curl/wget <args…>` | curl/wget-compatible shims |
+| `turbo install-shims` · `turbo status` | install shims / daemon overview |
 
-- CDNs that don't throttle per connection (Fastly and friends) already saturate your link — no win there; `turbo bench` will tell you.
-- HTTPS through the daemon proxy is tunneled without acceleration (no MITM by design).
-- SFTP requires SSH access (agent or `~/.ssh/id_*`).
+## How it works
 
-## Test doubles
+```text
+probe (Range: bytes=0-0) ─► 206? ─► split into ~4 ranges/connection
+        │                                    │
+        └─ no ranges / small file            workers pull largest unfinished range
+           ─► single stream                  ►  WriteAt into sparse .part
+                                             ►  fail? retry fast, requeue to another
+                                             ►     worker/host, 30s stall watchdog
+                                             ►  done? merge ranges, rename
+```
 
-`.tmp-test/` — local test servers: `segserver.go` (throttled HTTP with Range), `sftpserver.go` (SFTP with password auth).
+- `internal/dl` — HTTP engine (probe → adaptive range queue → retry/rebalance → resume → single-stream fallback) and the SFTP engine (parallel SSH sessions).
+- `internal/cache` — URL-keyed cache, TTL + ETag revalidation.
+- `internal/daemon` — forward proxy (plain HTTP accelerated, CONNECT tunneled, no MITM), JSON queue API.
+- `internal/brew` — parallel bottle prefetch (`brew fetch` × N via the turbo shim).
+- `internal/service` — launchd / systemd --user units.
+- `internal/shim` — curl/wget-compatible shims (`.cmd` on Windows).
+
+## FAQ
+
+**Will it make *every* download faster?**
+No — and nothing can. Servers that already saturate your link (Fastly-style CDNs, per-IP caps) see no gain. Servers that throttle per connection see 2–8×. `turbo bench` tells you which kind you're facing in 30 seconds.
+
+**Is it safe?**
+No MITM anywhere: HTTPS is tunneled, not intercepted; nothing is added to system trust stores. Shims only intercept plain GET downloads and pass everything else through untouched. Checksums can be enforced with `-sha256`.
+
+**Why does an agent want this?**
+`-q` quiet mode with clean exit codes, resume after interrupts, instant cache repeats for repeated downloads, and transparent curl/wget shims — agents get faster downloads without changing how they call curl.
+
+## Development
+
+```sh
+make build      # ./turbo
+make test       # go vet
+make dist       # release archives for all 6 platforms → dist/
+```
+
+Test doubles for the engine live in `.tmp-test/` (throttled HTTP server with Range/drop/vary modes, SFTP server).
 
 ## License
 
