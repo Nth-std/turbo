@@ -45,6 +45,7 @@ type Options struct {
 
 // Result summarizes a finished download.
 type Result struct {
+	ETag        string      // server validator of the downloaded content
 	Path        string
 	Size        int64
 	Connections int
@@ -88,6 +89,9 @@ func newTransport() *http.Transport {
 func Do(ctx context.Context, opt Options) (*Result, error) {
 	if opt.Connections <= 0 {
 		opt.Connections = DefaultConnections
+	}
+	if isSFTP(opt.URL) {
+		return sftpDo(ctx, opt)
 	}
 	if opt.Connections > MaxConnections {
 		opt.Connections = MaxConnections
@@ -140,6 +144,7 @@ func Do(ctx context.Context, opt Options) (*Result, error) {
 	if res.Duration > 0 {
 		res.Speed = float64(res.Size) / res.Duration.Seconds()
 	}
+	res.ETag = pr.etag
 	res.Path = out
 	return res, nil
 }

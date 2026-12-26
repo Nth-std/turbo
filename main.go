@@ -18,13 +18,15 @@ import (
 	"time"
 
 	"github.com/Nth-std/turbo/internal/cache"
+	"github.com/Nth-std/turbo/internal/brew"
 	"github.com/Nth-std/turbo/internal/daemon"
 	"github.com/Nth-std/turbo/internal/dl"
 	"github.com/Nth-std/turbo/internal/shim"
+	"github.com/Nth-std/turbo/internal/service"
 )
 
 // version is overridden at build time via -ldflags "-X main.version=...".
-var version = "0.2.0"
+var version = "0.3.0"
 
 
 func usage() {
@@ -40,6 +42,9 @@ usage:
   turbo curl <args...>           curl shim: accelerates plain GET downloads
   turbo wget <args...>           wget shim: same rules
   turbo install-shims            install curl/wget shims into ~/.turbo/bin
+  turbo brew <args...>          brew wrapper: parallel bottle prefetch via turbo
+  turbo service install|uninstall   daemon at login (launchd / systemd)
+  turbo status                  daemon and cache overview
   turbo help                     show this help
 
 get options:
@@ -175,7 +180,55 @@ func cmdCache(args []string) {
 
 type headerList []string
 
+
+func cmdService(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: turbo service install|uninstall")
+		os.Exit(2)
+	}
+	switch args[0] {
+	case "install":
+		if err := service.Install(); err != nil {
+			fail(err)
+		}
+	case "uninstall":
+		if err := service.Uninstall(); err != nil {
+			fail(err)
+		}
+	default:
+		fmt.Fprintln(os.Stderr, "usage: turbo service install|uninstall")
+		os.Exit(2)
+	}
+}
+
+func cmdStatus(args []string) {
+	if service.Installed() {
+		fmt.Println("service:  installed (daemon starts at login; remove: turbo service uninstall)")
+	} else {
+		fmt.Println("service:  not installed (turbo service install — daemon at login)")
+	}
+	resp, err := http.Get(daemonAddr() + "/api/status")
+	if err != nil {
+		fmt.Printf("daemon:   not reachable at %s\n", daemonAddr())
+		return
+	}
+	defer resp.Body.Close()
+	var st struct {
+		OK         bool   `json:"ok"`
+		Jobs       int    `json:"jobs"`
+		CacheDir   string `json:"cache_dir"`
+		CacheN     int    `json:"cache_entries"`
+		CacheBytes int64  `json:"cache_bytes"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&st) != nil {
+		fmt.Println("daemon:   bad response")
+		return
+	}
+	fmt.Printf("daemon:   up at %s\n", daemonAddr())
+	fmt.Printf("cache:    %d entries, %s total (%s)\n", st.CacheN, dl.FormatBytes(st.CacheBytes), st.CacheDir)
+}
 func (h *headerList) String() string { return strings.Join(*h, ", ") }
+
 func (h *headerList) Set(v string) error {
 	*h = append(*h, v)
 	return nil
@@ -338,6 +391,12 @@ func main() {
 		if err := shim.Install(); err != nil {
 			fail(err)
 		}
+	case "brew":
+		os.Exit(brew.Run(os.Args[2:]))
+	case "service":
+		cmdService(os.Args[2:])
+	case "status":
+		cmdStatus(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Println("turbo", version)
 	default:

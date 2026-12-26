@@ -6,3 +6,4 @@
 /.tmp-test/*.turbo.json
 .tokemy/
 .DS_Store
+/.tmp-test/sftpserver

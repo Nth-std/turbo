@@ -37,6 +37,10 @@ func main() {
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("ETag", `"turbo-segserver"`)
 		w.Header().Set("Last-Modified", lastMod)
+		if inm := r.Header.Get("If-None-Match"); inm != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		if r.Method == http.MethodHead {
 			w.WriteHeader(200)
 			return

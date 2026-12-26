@@ -73,8 +73,41 @@ func (s *Store) Get(raw string) (path string, size int64, ok bool) {
 	}
 	return s.dataPath(k), m.Size, true
 }
+// GetStale returns a cached path even when past TTL, together with its
+// ETag, so callers can revalidate with If-None-Match.
+func (s *Store) GetStale(raw string) (path string, etag string, ok bool) {
+	k := s.key(raw)
+	b, err := os.ReadFile(s.metaPath(k))
+	if err != nil {
+		return "", "", false
+	}
+	var m entryMeta
+	if json.Unmarshal(b, &m) != nil {
+		return "", "", false
+	}
+	st, err := os.Stat(s.dataPath(k))
+	if err != nil || st.Size() != m.Size {
+		return "", "", false
+	}
+	return s.dataPath(k), m.ETag, true
+}
 
-// Adopt moves a completed download into the store without copying.
+// Touch refreshes SavedAt after a successful revalidation.
+func (s *Store) Touch(raw string) {
+	k := s.key(raw)
+	b, err := os.ReadFile(s.metaPath(k))
+	if err != nil {
+		return
+	}
+	var m entryMeta
+	if json.Unmarshal(b, &m) != nil {
+		return
+	}
+	m.SavedAt = time.Now()
+	if nb, err := json.Marshal(m); err == nil {
+		os.WriteFile(s.metaPath(k), nb, 0o644)
+	}
+}
 func (s *Store) Adopt(raw, src, etag string) error {
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return err

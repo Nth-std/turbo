@@ -138,8 +138,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	n := len(s.jobs)
 	s.mu.Unlock()
+	entries, _ := s.store.List()
+	var total int64
+	for _, e := range entries {
+		total += e.Size
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"ok": true, "jobs": n, "cache_dir": s.store.Dir})
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "jobs": n, "cache_dir": s.store.Dir, "cache_entries": len(entries), "cache_bytes": total})
 }
 
 // proxyGET accelerates plain-HTTP GETs: cache hit is served instantly,
@@ -159,13 +164,25 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, u *url.URL) {
 			return
 		}
 	}
+	// Stale entry: ask the server with If-None-Match whether it still
+	// matches before paying for a full re-download.
+	if hit, etag, ok := s.store.GetStale(key); ok && etag != "" && s.revalidate(r.Context(), key, etag) {
+		s.store.Touch(key)
+		if f, err := os.Open(hit); err == nil {
+			defer f.Close()
+			w.Header().Set("X-Turbo-Cache", "REVALIDATED")
+			http.ServeContent(w, r, filepath.Base(hit), time.Time{}, f)
+			return
+		}
+	}
+
 	tmp := filepath.Join(s.tmp, fmt.Sprintf("dl-%d.bin", time.Now().UnixNano()))
 	res, err := dl.Do(r.Context(), dl.Options{URL: key, Output: tmp, Connections: 8, Quiet: true, NoProxy: true})
 	if err != nil {
 		http.Error(w, "turbo upstream: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	if err := s.store.Adopt(key, tmp, ""); err != nil {
+	if err := s.store.Adopt(key, tmp, res.ETag); err != nil {
 		os.Remove(tmp)
 	}
 	f, err := os.Open(s.store.PathFor(key))
@@ -177,6 +194,24 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, u *url.URL) {
 	w.Header().Set("X-Turbo-Cache", "MISS")
 	w.Header().Set("X-Turbo-Speed", fmt.Sprintf("%.1f MB/s", res.Speed/1e6))
 	http.ServeContent(w, r, filepath.Base(f.Name()), time.Time{}, f)
+}
+
+// revalidate probes the upstream with If-None-Match; true means the
+// cached copy is still current (304).
+func (s *Server) revalidate(ctx context.Context, key, etag string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, key, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("If-None-Match", etag)
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := s.fwd.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
+	return resp.StatusCode == http.StatusNotModified
 }
 
 // pass streams non-accelerated methods (POST, PUT, ...) through unchanged.

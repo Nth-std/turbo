@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"path/filepath"
 	"strings"
 
@@ -135,6 +136,8 @@ func pass(tool string, args []string) int {
 // realTool finds the first PATH entry for name outside the turbo shim dir.
 // realTool finds the first PATH entry for name outside the turbo shim dir
 // and the turbo binary dir, so the shim can never call itself.
+// realTool finds the first PATH entry for name outside the turbo shim dir
+// and the turbo binary dir, so the shim can never call itself.
 func realTool(name string) string {
 	excluded := map[string]bool{}
 	if me, err := os.Executable(); err == nil {
@@ -143,13 +146,19 @@ func realTool(name string) string {
 	if home, err := os.UserHomeDir(); err == nil {
 		excluded[filepath.Join(home, ".turbo", "bin")] = true
 	}
+	candidates := []string{name}
+	if runtime.GOOS == "windows" {
+		candidates = []string{name + ".exe", name + ".cmd", name}
+	}
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if excluded[dir] {
 			continue
 		}
-		p := filepath.Join(dir, name)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
+		for _, c := range candidates {
+			p := filepath.Join(dir, c)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p
+			}
 		}
 	}
 	return ""
@@ -157,28 +166,56 @@ func realTool(name string) string {
 
 // Install writes curl/wget wrapper scripts into ~/.turbo/bin and prints
 // the PATH lines to activate them.
-func Install() error {
+// Install writes curl/wget wrappers into ~/.turbo/bin and prints the
+// activation lines for the current platform.
+// Ensure writes the curl/wget shims (idempotent) and returns the shim dir.
+func Ensure() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return err
+		return "", err
 	}
-	exe, err = filepath.EvalSymlinks(exe)
-	if err != nil {
-		return err
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return "", err
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return err
+		return "", err
 	}
 	dir := filepath.Join(home, ".turbo", "bin")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		for _, t := range []string{"curl", "wget"} {
+			script := fmt.Sprintf("@echo off\r\n%q %s %%*\r\n", exe, t)
+			if err := os.WriteFile(filepath.Join(dir, t+".cmd"), []byte(script), 0o644); err != nil {
+				return "", err
+			}
+		}
+		return dir, nil
 	}
 	for _, t := range []string{"curl", "wget"} {
 		script := fmt.Sprintf("#!/bin/sh\nexec %q %s \"$@\"\n", exe, t)
 		if err := os.WriteFile(filepath.Join(dir, t), []byte(script), 0o755); err != nil {
-			return err
+			return "", err
 		}
+	}
+	return dir, nil
+}
+
+// Install writes the shims and prints the activation lines.
+func Install() error {
+	dir, err := Ensure()
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		fmt.Printf(`shims installed in %s
+
+Add %s to your user PATH (reopen the terminal afterwards), e.g. in PowerShell:
+  [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path","User") + ";%s", "User")
+`, dir, dir, dir)
+		return nil
 	}
 	fmt.Printf(`shims installed in %s
 
