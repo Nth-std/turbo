@@ -55,7 +55,7 @@ type Options struct {
 
 // Result summarizes a finished download.
 type Result struct {
-	ETag        string      // server validator of the downloaded content
+	ETag        string // server validator of the downloaded content
 	Path        string
 	Size        int64
 	Transferred int64 // bytes actually moved this run (Size minus resumed prefix)
@@ -461,7 +461,7 @@ func (s *segment) fetch(ctx context.Context, client *http.Client, pr *probeResul
 				continue
 			}
 		}
-		lastErr = s.stream(ctx, resp.Body, f, off, rep)
+		lastErr = s.stream(ctx, &bodyWatchdog{rc: resp.Body, idle: 30 * time.Second}, f, off, rep)
 		resp.Body.Close()
 		if lastErr == nil && s.done.Load() >= s.end-s.start+1 {
 			return nil
@@ -496,6 +496,35 @@ func (s *segment) stream(ctx context.Context, r io.Reader, f *os.File, off int64
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+	}
+}
+
+// bodyWatchdog aborts a stalled transfer: if no bytes arrive within idle,
+// the body is closed, which unblocks a pending Read with an error so the
+// retry/rebalance logic can kick in. Without it a hung connection would
+// silently stall the whole download forever.
+type bodyWatchdog struct {
+	rc   io.ReadCloser
+	idle time.Duration
+	t    *time.Timer
+}
+
+func (b *bodyWatchdog) Read(p []byte) (int, error) {
+	if b.t == nil {
+		b.t = time.AfterFunc(b.idle, func() { b.rc.Close() })
+	} else {
+		b.t.Reset(b.idle)
+	}
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.t.Reset(b.idle)
+	}
+	return n, err
+}
+
+func (b *bodyWatchdog) stop() {
+	if b.t != nil {
+		b.t.Stop()
 	}
 }
 
@@ -561,11 +590,13 @@ func downloadSingle(ctx context.Context, client *http.Client, pr *probeResult, o
 	rep.setBase(offset)
 
 	buf := make([]byte, 256<<10)
+	bw := &bodyWatchdog{rc: resp.Body, idle: 30 * time.Second}
+	defer bw.stop()
 	var written int64
 	var rerr error
 	for {
 		var n int
-		n, rerr = resp.Body.Read(buf)
+		n, rerr = bw.Read(buf)
 		if n > 0 {
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				return nil, werr
