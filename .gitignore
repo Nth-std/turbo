@@ -1,0 +1,8 @@
+/turbo
+/dist/
+/.tmp-test/segserver
+/.tmp-test/*.bin
+/.tmp-test/*.part
+/.tmp-test/*.turbo.json
+.tokemy/
+.DS_Store
