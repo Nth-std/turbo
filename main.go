@@ -27,7 +27,7 @@ import (
 )
 
 // version is overridden at build time via -ldflags "-X main.version=...".
-var version = "0.4.0"
+var version = "0.4.1"
 
 func usage() {
 	fmt.Print(`turbo ` + version + ` — terminal download accelerator
@@ -280,11 +280,16 @@ func cmdGet(args []string) {
 	var headers headerList
 	fs.Var(&headers, "H", "extra header 'Key: value' (repeatable)")
 	fs.Parse(args)
-	if fs.NArg() < 1 {
+	urls, err := parseLoose(fs, args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turbo:", err)
+		os.Exit(2)
+	}
+	if len(urls) < 1 {
 		usage()
 		os.Exit(2)
 	}
-	if fs.NArg() > 1 && *out != "" {
+	if len(urls) > 1 && *out != "" {
 		fmt.Fprintln(os.Stderr, "turbo: -o applies to a single URL; batch mode derives names from URLs")
 		os.Exit(2)
 	}
@@ -306,7 +311,7 @@ func cmdGet(args []string) {
 			URL:         u,
 			Output:      *out,
 			Connections: *conns,
-			Quiet:       *quiet || fs.NArg() > 1,
+			Quiet:       *quiet || len(urls) > 1,
 			UserAgent:   *agent,
 			Header:      hdr,
 			Mirrors:     mirrors,
@@ -314,8 +319,8 @@ func cmdGet(args []string) {
 		})
 	}
 
-	if fs.NArg() == 1 {
-		res, err := download(fs.Arg(0))
+	if len(urls) == 1 {
+		res, err := download(urls[0])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "turbo: error:", err)
 			os.Exit(1)
@@ -333,7 +338,7 @@ func cmdGet(args []string) {
 		mu     sync.Mutex
 		failed int
 	)
-	for _, u := range fs.Args() {
+	for _, u := range urls {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(u string) {
@@ -357,15 +362,39 @@ func cmdGet(args []string) {
 	}
 }
 
+// parseLoose parses flags and positionals in any order (curl-style):
+// `turbo get url -o f` behaves like `turbo get -o f url`. Go's flag package
+// stops at the first non-flag argument, so parsing is repeated with each
+// positional stashed away until only positionals remain.
+func parseLoose(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	rest := args
+	for {
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		rest = fs.Args()
+		if len(rest) == 0 {
+			return pos, nil
+		}
+		pos = append(pos, rest[0])
+		rest = rest[1:]
+	}
+}
+
 func cmdBench(args []string) {
 	fs := flag.NewFlagSet("bench", flag.ExitOnError)
 	conns := fs.Int("N", dl.DefaultConnections, "connections for the segmented run")
-	fs.Parse(args)
-	if fs.NArg() < 1 {
+	urls, err := parseLoose(fs, args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "turbo:", err)
+		os.Exit(2)
+	}
+	if len(urls) < 1 {
 		usage()
 		os.Exit(2)
 	}
-	u := fs.Arg(0)
+	u := urls[0]
 	ctx, stop := contextWithSignal()
 	defer stop()
 
