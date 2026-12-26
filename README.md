@@ -118,6 +118,10 @@ Two hosts, each capping aggregate bandwidth at 8 MB/s (`-m` mirror):
 
 Every run verified by SHA-256. Run your own: `turbo bench <url>`.
 
+Real network, big CDNs (VSCode/Microsoft, GitHub assets): both sides ~2–3 MB/s — those CDNs cap bandwidth per client IP, and no downloader can beat that. What turbo still adds there: it recovers from stalled connections automatically (curl can hang or fail mid-transfer) and validates mirror sizes.
+
+The multi-connection wins come from hosts that throttle **per connection** — file hosts, slow mirrors, SFTP, high-RTT links. `turbo bench <url>` shows which kind you're facing.
+
 ## Honest limitations
 
 - CDNs that don't throttle per connection (Fastly and friends) already saturate your link — no win there; `turbo bench` will tell you.
